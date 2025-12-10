@@ -1,0 +1,703 @@
+config/databaseconnect.js:
+
+const mongoose = require("mongoose");
+
+const connectDB = async () => {
+    try {
+        await mongoose.connect(process.env.MONGO_URI);
+        console.log("MongoDB connected!");
+    } catch (error) {
+        console.error(error);
+        process.exit(1);
+    }
+};
+
+module.exports = connectDB;
+
+
+
+// controllers/authController.js:
+
+const User = require('../models/User');
+const jwt = require('jsonwebtoken');
+
+const generateToken = (id) => {
+    return jwt.sign({ id }, process.env.JWT_SECRET, {
+        expiresIn: '30d', // Hết hạn sau 30 ngày
+    });
+};
+
+class AuthController {
+
+    async registerUser(req, res) {
+        const { username, email, password } = req.body;
+
+        try {
+            let user = await User.findOne({ email });
+
+            if (user) {
+                return res.status(400).json({ message: 'Người dùng đã tồn tại' });
+            }
+
+            user = await User.create({
+                username,
+                email,
+                password,
+            });
+
+            res.status(201).json({
+                _id: user._id,
+                username: user.username,
+                token: generateToken(user._id),
+            });
+
+        } catch (error) {
+            res.status(500).json({ message: error.message });
+        }
+    }
+
+    async loginUser(req, res) {
+        const { email, password } = req.body;
+
+        try {
+            const user = await User.findOne({ email });
+
+            if (user && (await user.matchPassword(password))) {
+                res.json({
+                    _id: user._id,
+                    username: user.username,
+                    token: generateToken(user._id),
+                });
+            } else {
+                res.status(401).json({ message: 'Email hoặc mật khẩu không đúng' });
+            }
+        } catch (error) {
+            res.status(500).json({ message: error.message });
+        }
+    }
+
+    getMe(req, res) {
+        const user = req.user;
+
+        if (!user) {
+            return res.status(404).json({ message: 'Không tìm thấy hồ sơ người dùng.' });
+        }
+
+        res.json({
+            _id: user._id,
+            username: user.username,
+            email: user.email,
+            targetLanguage: user.targetLanguage
+        });
+    }
+}
+
+module.exports = new AuthController();
+
+
+// controllers/courseController.js
+
+
+const Course = require('../models/Course');
+const asyncHandler = require('express-async-handler'); // Dùng để bọc các phương thức async
+
+class CourseController {
+
+    getCourses = asyncHandler(async (req, res) => {
+        const courses = await Course.find({})
+            .select('title description language level');
+        res.json(courses);
+    });
+
+    getCourseById = asyncHandler(async (req, res) => {
+        const course = await Course.findById(req.params.id)
+            .populate('lessons', 'title type'); // Hiển thị các bài học kèm theo
+
+        if (course) {
+            res.json(course);
+        } else {
+            res.status(404);
+            throw new Error('Không tìm thấy khóa học');
+        }
+    });
+
+    createCourse = asyncHandler(async (req, res) => {
+        const { title, description, language, level } = req.body;
+
+        if (!title || !description || !language) {
+            res.status(400);
+            throw new Error('Vui lòng điền đầy đủ các trường bắt buộc');
+        }
+
+        const course = new Course({
+            title,
+            description,
+            language,
+            level: level || 'Beginner', // Mặc định là Beginner nếu không có level
+            createdBy: req.user._id, // Lấy ID người dùng từ JWT đã được đính kèm (nhờ middleware protect)
+        });
+
+        const createdCourse = await course.save();
+        res.status(201).json(createdCourse);
+    });
+}
+
+module.exports = new CourseController();
+
+// controllers/lessonController.js:
+
+const Lesson = require('../models/Lesson');
+const Course = require('../models/Course'); // Cần để cập nhật Course
+const asyncHandler = require('express-async-handler');
+
+class LessonController {
+
+    getLesson = asyncHandler(async (req, res) => {
+        const lesson = await Lesson.findById(req.params.id)
+            .populate('vocabulary', 'word translation'); // Hiển thị từ vựng kèm theo
+
+        if (!lesson) {
+            res.status(404);
+            throw new Error('Không tìm thấy bài học');
+        }
+        res.json(lesson);
+    });
+
+    createLesson = asyncHandler(async (req, res) => {
+        const { title, courseId, type, content, vocabulary, order } = req.body;
+
+        if (!title || !courseId || !content || order === undefined) {
+            res.status(400);
+            throw new Error('Thiếu các trường bắt buộc (title, courseId, content, order)');
+        }
+
+        const lesson = await Lesson.create({
+            title,
+            courseId,
+            type,
+            content,
+            vocabulary,
+            order,
+        });
+
+        await Course.findByIdAndUpdate(
+            courseId,
+            { $push: { lessons: lesson._id } },
+            { new: true, useFindAndModify: false }
+        );
+
+        res.status(201).json(lesson);
+    });
+}
+
+module.exports = new LessonController();
+
+// controllers/progressController.js:
+
+const Progress = require('../models/Progress');
+const asyncHandler = require('express-async-handler');
+
+class ProgressController {
+
+    calculateNextReviewDate(masteryLevel) {
+        const intervals = [
+            0,      // Level 0: Học lại ngay
+            0.007,  // Level 1: 10 phút (~0.007 ngày)
+            1,      // Level 2: 1 ngày
+            3,      // Level 3: 3 ngày
+            7,      // Level 4: 7 ngày
+            30,     // Level 5: 30 ngày
+            90,     // Level 6: 90 ngày
+        ];
+
+        const intervalDays = intervals[Math.min(masteryLevel, intervals.length - 1)];
+
+        const nextDate = new Date();
+        nextDate.setDate(nextDate.getDate() + intervalDays);
+        return nextDate;
+    };
+
+    updateProgress = asyncHandler(async (req, res) => {
+        const userId = req.user._id;
+        const { wordId, result } = req.body; // result: "hard", "good", "easy"
+
+        if (!wordId || !result) {
+            res.status(400);
+            throw new Error('Thiếu wordId hoặc result (hard/good/easy)');
+        }
+
+        let progress = await Progress.findOne({ userId, wordId });
+
+        if (!progress) {
+            progress = await Progress.create({ userId, wordId });
+        }
+
+        let newMasteryLevel = progress.masteryLevel;
+
+        if (result === 'easy') {
+            newMasteryLevel = Math.min(progress.masteryLevel + 2, 6); // Tăng 2 cấp
+        } else if (result === 'good') {
+            newMasteryLevel = Math.min(progress.masteryLevel + 1, 6); // Tăng 1 cấp
+        } else if (result === 'hard') {
+            newMasteryLevel = Math.max(progress.masteryLevel - 1, 1); // Giảm 1 cấp, tối thiểu 1
+        } else {
+            res.status(400);
+            throw new Error('Result không hợp lệ.');
+        }
+
+        const nextReviewDate = this.calculateNextReviewDate(newMasteryLevel);
+
+        progress.masteryLevel = newMasteryLevel;
+        progress.nextReviewDate = nextReviewDate;
+        progress.lastPracticed = Date.now();
+        await progress.save();
+
+        res.json({
+            message: 'Tiến độ đã được cập nhật',
+            masteryLevel: newMasteryLevel,
+            nextReviewDate: nextReviewDate.toISOString()
+        });
+    });
+
+    getUserStats = asyncHandler(async (req, res) => {
+        const userId = req.user._id;
+        const today = new Date();
+
+        const totalLearned = await Progress.countDocuments({ userId: userId, masteryLevel: { $gt: 0 } });
+
+        const dueForReview = await Progress.countDocuments({
+            userId: userId,
+            nextReviewDate: { $lte: today }
+        });
+
+        res.json({
+            totalWordsLearned: totalLearned,
+            wordsDueForReview: dueForReview,
+        });
+    });
+}
+
+module.exports = new ProgressController();
+
+// controllers/vocabController.js:
+
+const Vocabulary = require('../models/Vocabulary');
+const Progress = require('../models/Progress');
+const asyncHandler = require('express-async-handler');
+
+class VocabController {
+
+    getWord = asyncHandler(async (req, res) => {
+        const word = await Vocabulary.findById(req.params.id);
+
+        if (!word) {
+            res.status(404);
+            throw new Error('Không tìm thấy từ vựng');
+        }
+        res.json(word);
+    });
+
+    addWordToCourse = asyncHandler(async (req, res) => {
+
+        const { word, translation, language, courseId, exampleSentence } = req.body;
+
+        if (!word || !translation || !language) {
+            res.status(400);
+            throw new Error('Vui lòng điền đầy đủ các trường bắt buộc');
+        }
+
+        const newWord = await Vocabulary.create({
+            word,
+            translation,
+            language,
+            courseId,
+            exampleSentence,
+        });
+
+        res.status(201).json(newWord);
+    });
+
+    getWordsForReview = asyncHandler(async (req, res) => {
+        const userId = req.user._id;
+        const today = new Date();
+
+        const progressList = await Progress.find({
+            userId: userId,
+            nextReviewDate: { $lte: today }
+        })
+            .populate('wordId'); // Nối (Join) với thông tin từ vựng
+
+        const wordsToReview = progressList.map(progress => ({
+            word: progress.wordId,
+            progress: {
+                masteryLevel: progress.masteryLevel,
+                nextReviewDate: progress.nextReviewDate,
+                _id: progress._id,
+            }
+        }));
+
+        res.json(wordsToReview);
+    });
+}
+
+module.exports = new VocabController();
+
+// middleware/authMiddleware.js
+
+const jwt = require('jsonwebtoken');
+const User = require('../models/User'); // Import User model
+const asyncHandler = require('express-async-handler'); // Dùng để xử lý lỗi bất đồng bộ
+
+// Hàm Middleware bảo vệ Route
+const protect = asyncHandler(async (req, res, next) => {
+    let token;
+
+    // 1. Kiểm tra tiêu đề Authorization
+    // Định dạng Authorization: Bearer <token>
+    if (
+        req.headers.authorization &&
+        req.headers.authorization.startsWith('Bearer')
+    ) {
+        try {
+            // Lấy token từ header (tách bỏ 'Bearer ')
+            token = req.headers.authorization.split(' ')[1];
+
+            // Giải mã token
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+            // Tìm người dùng dựa trên ID trong token và đính kèm vào req
+            req.user = await User.findById(decoded.id).select('-password');
+
+            // Nếu tìm thấy user, chuyển sang middleware hoặc controller tiếp theo
+            next();
+        } catch (error) {
+            console.error(error);
+            res.status(401);
+            throw new Error('Không được phép, token bị lỗi hoặc hết hạn');
+        }
+    }
+
+    if (!token) {
+        res.status(401);
+        throw new Error('Không được phép, thiếu token');
+    }
+});
+
+module.exports = { protect };
+
+// middleware/errorMiddleware.js
+
+const notFound = (req, res, next) => {
+    const error = new Error(`Not Found - ${req.originalUrl}`);
+    res.status(404);
+    next(error); // Chuyển lỗi này tới errorHandler
+};
+
+const errorHandler = (err, req, res, next) => {
+    const statusCode = res.statusCode === 200 ? 500 : res.statusCode;
+
+    res.status(statusCode);
+
+    res.json({
+        message: err.message,
+        stack: process.env.NODE_ENV === 'production' ? null : err.stack,
+    });
+};
+
+module.exports = { notFound, errorHandler };
+
+
+// models/Course.js
+
+const mongoose = require('mongoose');
+
+const CourseSchema = new mongoose.Schema({
+    title: {
+        type: String,
+        required: true,
+        trim: true,
+    },
+    description: {
+        type: String,
+        required: true,
+    },
+    language: {
+        type: String,
+        required: true,
+        enum: ['English', 'French', 'Spanish', 'Vietnamese'],
+    },
+    level: {
+        type: String,
+        required: true,
+        enum: ['Beginner', 'Intermediate', 'Advanced'],
+        default: 'Beginner',
+    },
+    lessons: [{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Lesson',
+    }],
+    createdBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        required: true,
+    },
+    createdAt: {
+        type: Date,
+        default: Date.now,
+    },
+});
+
+module.exports = mongoose.model('Course', CourseSchema);
+
+
+// models/Lesson.js
+
+const mongoose = require('mongoose');
+
+const LessonSchema = new mongoose.Schema({
+    title: {
+        type: String,
+        required: true,
+        trim: true,
+    },
+    courseId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Course',
+        required: true,
+    },
+    type: {
+        type: String,
+        required: true,
+        enum: ['Vocabulary', 'Grammar', 'Reading', 'Quiz', 'Listening'],
+        default: 'Vocabulary',
+    },
+    content: {
+        type: String,
+        required: true,
+    },
+    vocabulary: [{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Vocabulary',
+    }],
+    order: {
+        type: Number,
+        required: true,
+    },
+    createdAt: {
+        type: Date,
+        default: Date.now,
+    },
+});
+
+module.exports = mongoose.model('Lesson', LessonSchema);
+
+// models/Progress.js
+
+const mongoose = require('mongoose');
+
+const ProgressSchema = new mongoose.Schema({
+    userId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        required: true,
+    },
+    wordId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Vocabulary',
+        required: true,
+    },
+    masteryLevel: {
+        type: Number,
+        default: 0,
+        min: 0,
+        max: 5,
+    },
+    nextReviewDate: {
+        type: Date,
+        default: Date.now,
+    },
+    lastPracticed: {
+        type: Date,
+        default: Date.now,
+    },
+    uniqueWordProgress: {
+        type: String,
+        unique: true,
+        required: true,
+    }
+});
+
+ProgressSchema.pre('validate', function (next) {
+    this.uniqueWordProgress = `${this.userId}_${this.wordId}`;
+    next();
+});
+
+module.exports = mongoose.model('Progress', ProgressSchema);
+
+
+// models/User.js
+
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+
+const UserSchema = new mongoose.Schema({
+    username: {
+        type: String,
+        required: true,
+        unique: true,
+    },
+    email: {
+        type: String,
+        required: true,
+        unique: true,
+        match: [/.+\@.+\..+/, 'Vui lòng nhập email hợp lệ'],
+    },
+    password: {
+        type: String,
+        required: true,
+    },
+    targetLanguage: {
+        type: String,
+        default: 'English',
+    },
+    createdAt: {
+        type: Date,
+        default: Date.now,
+    },
+});
+
+UserSchema.pre('save', async function (next) {
+    if (!this.isModified('password')) {
+        next();
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    this.password = await bcrypt.hash(this.password, salt);
+});
+
+UserSchema.methods.matchPassword = async function (enteredPassword) {
+    return await bcrypt.compare(enteredPassword, this.password);
+};
+
+module.exports = mongoose.model('User', UserSchema);
+
+// models/Vocabulary.js
+
+const mongoose = require('mongoose');
+
+const VocabularySchema = new mongoose.Schema({
+    word: {
+        type: String,
+        required: true,
+        unique: true,
+        trim: true,
+    },
+    translation: {
+        type: String,
+        required: true,
+    },
+    language: {
+        type: String,
+        required: true,
+    },
+    exampleSentence: {
+        type: String,
+    },
+    audioUrl: {
+        type: String,
+    },
+    courseId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Course',
+        required: false,
+    },
+    tags: [String],
+    createdAt: {
+        type: Date,
+        default: Date.now,
+    },
+});
+
+module.exports = mongoose.model('Vocabulary', VocabularySchema);
+
+// routes/authRoutes.js
+
+const express = require('express');
+const AuthController = require('../controllers/authController');
+const { protect } = require('../middleware/authMiddleware');
+
+const router = express.Router();
+
+router.post('/register', AuthController.registerUser);
+router.post('/login', AuthController.loginUser);
+router.get('/me', protect, AuthController.getMe);
+
+module.exports = router;
+
+// routes/courseRoutes.js
+
+const express = require('express');
+const CourseController = require('../controllers/courseController');
+const { protect } = require('../middleware/authMiddleware');
+
+const router = express.Router();
+
+router.get('/', CourseController.getCourses);
+router.get('/:id', CourseController.getCourseById);
+router.post('/', protect, CourseController.createCourse);
+
+module.exports = router;
+
+// routes/lessonRoutes.js
+
+const express = require('express');
+const LessonController = require('../controllers/lessonController');
+const { protect } = require('../middleware/authMiddleware');
+
+const router = express.Router();
+
+// GET /api/lessons/:id - Lấy chi tiết bài học
+router.get('/:id', LessonController.getLesson);
+
+// POST /api/lessons - Tạo bài học mới
+router.post('/', protect, LessonController.createLesson);
+
+module.exports = router;
+
+// routes/progressRoutes.js
+
+const express = require('express');
+const ProgressController = require('../controllers/progressController');
+const { protect } = require('../middleware/authMiddleware');
+
+const router = express.Router();
+
+// @route PUT /api/progress/update
+router.put('/update', protect, ProgressController.updateProgress);
+
+// @route GET /api/progress/stats
+router.get('/stats', protect, ProgressController.getUserStats);
+
+module.exports = router; 
+
+
+// routes/vocabRoutes.js
+
+const express = require('express');
+const VocabController = require('../controllers/vocabController');
+const { protect } = require('../middleware/authMiddleware');
+
+const router = express.Router();
+
+router.get('/:id', VocabController.getWord);
+
+router.get('/review/due', protect, VocabController.getWordsForReview);
+
+router.post('/', protect, VocabController.addWordToCourse);
+
+module.exports = router;
+
+// .env 
+MONGO_URI=""
+JWT_SECRET=""
+PORT=5000
